@@ -1,0 +1,5 @@
+.DS_Store
+/LOY-RNAseq-analysis/renv
+LOY-RNAseq-analysis/.RData
+LOY-RNAseq-analysis/.Rhistory
+LOY-RNAseq-analysis/.Rprofile

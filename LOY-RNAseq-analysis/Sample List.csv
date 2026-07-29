@@ -1,0 +1,25 @@
+sample_name, group, cell_line
+ccr1786o,Control,786o
+ccr1a2058,Control,a2058
+ccr1lovo,Control,lovo
+ccr1nalm6,Control,nalm6
+ccr1snu1,Control,snu1
+ccr1thp1,LoY,thp1
+ccr2786o,Control,786o
+ccr2a2058,Control,a2058
+ccr2lovo,Control,lovo
+ccr2nalm6,Control,nalm6
+ccr2snu1,Control,snu1
+ccr2thp1,LoY,thp1
+loyr1786o,LoY,786o
+loyr1a2058,LoY,a2058
+loyr1lovo,LoY,lovo
+loyr1nalm6,LoY,nalm6
+loyr1snu1,LoY,snu1
+loyr1thp1,Control,thp1
+loyr2786o,LoY,786o
+loyr2a2058,LoY,a2058
+loyr2lovo,LoY,lovo
+loyr2nalm6,LoY,nalm6
+loyr2snu1,LoY,snu1
+loyr2thp1,Control,thp1

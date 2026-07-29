@@ -1,0 +1,512 @@
+---
+title: "Analysis"
+output: html_document
+---
+
+```{r}
+library(edgeR)
+library(tidyverse)
+library(ggrepel)
+library("clusterProfiler")
+library("org.Hs.eg.db") 
+library("enrichplot")   
+library("msigdbr")
+```
+
+```{r}
+counts <- read.csv("gene_count.csv")
+samples <- read.csv("Sample List.csv")
+raw.counts <- counts %>% dplyr::select(gene_id, samples$sample_name)
+annotation <- counts %>% dplyr::select(-all_of(samples$sample_name))
+```
+
+
+# Compare all LoY vs WT
+```{r}
+group <- factor(samples$group, levels = c("Control", "LoY"))
+cell_line <- factor(samples$cell_line)
+samples.design <- model.matrix(~ 0 + cell_line + group, data = y$samples) # design
+colnames(samples.design)
+
+y <- DGEList(counts = raw.counts, samples = samples, group = samples$group)
+y$genes <- annotation
+keep <- filterByExpr(y)
+table(keep)
+
+y <- y[keep, , keep.lib.sizes=FALSE]
+y <- normLibSizes(y) # TMM normalization
+# calculate CPM 
+log2_cpm <- cpm(y, log = TRUE, prior.count = 1, normalized.lib.sizes = T)
+log2_tmm_data_with_annotations <- cbind(y$genes, log2_cpm)
+
+gene_annotations <- data.frame(GeneID = y$genes$gene_id, Description = y$genes$gene_description)
+gsea.input <- cbind(gene_annotations, log2_cpm)
+# write.table(gsea.input, file="log2_TMM_normalized_counts.txt",
+#             sep="\t", quote=FALSE, row.names=FALSE)
+
+y <- estimateDisp(y, samples.design, robust=TRUE)
+print(y$common.dispersion)
+
+plotMDS(y)   
+plotBCV(y)
+
+fit <- glmQLFit(y, samples.design, robust=TRUE)
+plotQLDisp(fit)
+
+# Test for Control vs LoY
+qlf <- glmQLFTest(fit)
+topTags(qlf)
+
+```
+
+```{r PCA}
+library(ggrepel)
+# 1. Get Log-CPM values (Normalized counts)
+# We transpose (t) because prcomp expects samples as rows
+logcpm <- cpm(y, log=TRUE)
+pca <- prcomp(t(logcpm), scale. = TRUE)
+
+# 2. Create a plotting dataframe
+# We combine the PC coordinates with your metadata
+pca_data <- data.frame(
+  PC1 = pca$x[, 1],
+  PC2 = pca$x[, 2],
+  CellLine = y$samples$cell_line,
+  Condition = y$samples$group,
+  SampleID = rownames(y$samples)
+)
+
+# 3. Calculate percent variance for the axis labels
+percentVar <- round(100 * summary(pca)$importance[2, 1:2])
+
+
+ggplot(pca_data, aes(x = PC1, y = PC2, color = CellLine, shape = Condition)) +
+  geom_point(size = 4, alpha = 0.8) + # Large, slightly transparent points
+  
+  # Use a distinct color palette
+  scale_color_brewer(palette = "Set1") + 
+  
+  # Manually assign shapes to your conditions to make them intuitive
+  scale_shape_manual(values = c("Control" = 16, 
+                                "LoY" = 17)) +
+  
+  # Labels with variance explained
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  ggtitle("PCA: All Cell Lines Combined") +
+  theme_bw()
+
+ggplot(pca_data, aes(x = PC1, y = PC2, color = Condition, shape = Condition)) +
+  geom_point(size = 4) +
+  
+  # Create a separate panel for each Cell Line
+  facet_wrap(~ CellLine, scales = "free") + 
+  
+  # Custom colors for Genotypes this time
+  scale_color_manual(values = c("Control" = "grey50", 
+                                "LoY" = "red")) +
+  
+  scale_shape_manual(values = c("Control" = 16, 
+                                "LoY" = 17)) +
+  
+  theme_bw() +
+  ggtitle("PCA: Genotype Separation per Cell Line")
+```
+
+
+```{r}
+# 10. Summary of Upregulated / Downregulated genes (FDR < 0.05)
+summary(decideTests(qlf))
+
+# Export results
+# write.csv(topTags(qlf, n=Inf)$table, "LoY_vs_Control_BlockedByCellLine.csv")
+
+
+  
+```
+# Check Y expression
+```{r}
+genes_Y <- rownames(y)[y$genes$gene_chr == "Y"]
+genes_X <- rownames(y)[y$genes$gene_chr == "X"]
+
+# Calculate the mean expression for X and Y genes per sample
+# This creates a vector of length = number of samples
+score_Y <- colMeans(log2_cpm[rownames(log2_cpm) %in% genes_Y, ])
+score_X <- colMeans(log2_cpm[rownames(log2_cpm) %in% genes_X, ])
+
+# Create a plotting data frame combining these scores with your metadata
+plot_data <- data.frame(
+  Sample = rownames(y$samples),
+  Group = y$samples$group,      # "Control" vs "LoY"
+  CellLine = y$samples$cell_line,
+  Mean_Expr_Y = score_Y,
+  Mean_Expr_X = score_X
+)
+
+ggplot(plot_data, aes(x = Mean_Expr_X, y = Mean_Expr_Y, color = Group, shape = CellLine)) +
+  geom_point(size = 4, alpha = 0.8) +
+  theme_bw() +
+  labs(title = "Validation of Y Chromosome Loss",
+       subtitle = "Comparison of Mean Global Expression: ChrY vs ChrX",
+       x = "Mean Expression (Chr X) [logCPM]",
+       y = "Mean Expression (Chr Y) [logCPM]") +
+  scale_color_manual(values = c("Control" = "blue", "LoY" = "red")) +
+  theme(text = element_text(size = 14))
+
+ggplot(plot_data, aes(x = Group, y = Mean_Expr_Y, fill = Group)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.5) +
+  geom_jitter(width = 0.2, size = 2) +
+  facet_wrap(~ CellLine, scales = "free_y") +  # Important: scales="free_y" handles different baselines
+  theme_bw() +
+  labs(title = "Y Chromosome Expression by Cell Line",
+       y = "Mean ChrY logCPM") +
+  scale_fill_manual(values = c("Control" = "grey", "LoY" = "firebrick")) +
+  theme(legend.position = "none",
+        strip.background = element_rect(fill="white"))
+```
+
+## Differential Expression analysis
+```{r}
+fc_threshold = 1
+
+# identify significant DE genes
+is.de <- decideTests(qlf, p.value = 0.05)
+summary_de <- summary(is.de)
+top_tags <- topTags(qlf, n = Inf)
+upregulated <- sum(is.de == 1)
+downregulated <- sum(is.de == -1)
+no_change <- sum(is.de == 0)
+
+# apply a threshold for DE genes
+thresholded_results <- top_tags$table[
+top_tags$table$FDR <= 0.05 & abs(top_tags$table$logFC) >= fc_threshold, ]
+
+plot_data <- data.frame(
+      Category = c("Upregulated", "Downregulated", "No Change"),
+      Count = c(upregulated, downregulated, no_change),
+      Comparison = "Control vs LoY"
+    )
+  
+plot <- ggplot(plot_data, aes(x = Comparison, y = Count, fill = Category)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(aes(label = Count), 
+            position = position_dodge(width = 0.9), 
+            vjust = -0.5) +
+  labs(title = "Differential Expression Across Comparisons",
+       x = "Comparison",
+       y = "Number of Genes") +
+  theme_minimal() +
+  scale_fill_manual(values = c("Upregulated" = "orange", "Downregulated" = "lightblue", "No Change" = "gray"))
+
+print(plot)
+
+plot_data <- data.frame(
+  Category = c("Upregulated", "Downregulated", "ALL"),
+  Count = c(
+    # Upregulated: Greater than positive threshold
+    nrow(thresholded_results[thresholded_results$logFC >= fc_threshold, ]),
+    
+    # Downregulated: Less than NEGATIVE threshold
+    nrow(thresholded_results[thresholded_results$logFC <= -fc_threshold, ]),
+    
+    # ALL: Sum of the above two
+    nrow(thresholded_results[thresholded_results$logFC >= fc_threshold, ]) + 
+    nrow(thresholded_results[thresholded_results$logFC <= -fc_threshold, ])
+  ),
+  Comparison = "Control vs LoY"
+)
+
+plot <- ggplot(plot_data, aes(x = Comparison, y = Count, fill = Category)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_text(aes(label = Count), 
+            position = position_dodge(width = 0.9), 
+            vjust = -0.5) +  # Adds numbers on top of bars
+  labs(title = "Differential Expression Across Comparisons (padj <= 0.05 or |logFC| >= 1) ",
+       x = "Comparison",
+       y = "Number of Genes") +
+  theme_minimal() +
+  scale_fill_manual(values = c("Upregulated" = "orange", "Downregulated" = "lightblue", "ALL" = "darkgreen"))
+
+print(plot)
+
+```
+## GSEA
+### import data
+```{r GSEA - import input}
+ranked_data_PRO_versus_REV <- read.table("ranked_gene_list_LoY_versus_Control_1767738479273.tsv", 
+                          header = TRUE, 
+                          sep = "\t", 
+                          quote = "",
+                          fill = TRUE,
+                          comment.char = "")
+
+# import gene set
+H_t2g <- msigdbr(species = "Homo sapiens", category = "H") %>% dplyr::select(gs_name, entrez_gene, gs_description)
+C5_t2g <- msigdbr(species = "Homo sapiens", category = "C5") %>% dplyr::select(gs_name, entrez_gene, gs_description)
+C2_t2g <- msigdbr(species = "Homo sapiens", category = "C2") %>% dplyr::select(gs_name, entrez_gene, gs_description)
+```
+
+### analysis
+```{r GSEA PRO_versus_REV}
+pvalue_cutoff <- 0.05
+n_permutations <- 100000
+ranked_genes <- setNames(ranked_data_PRO_versus_REV$SCORE, ranked_data_PRO_versus_REV$NAME)
+# Map to Entrez IDs
+entrez_ids <- mapIds(org.Hs.eg.db, 
+                     keys = names(ranked_genes), 
+                     column = "ENTREZID", 
+                     keytype = "SYMBOL", 
+                     multiVals = "first")
+
+# Remove unmapped genes 
+ranked_genes_entrez <- ranked_genes[!is.na(entrez_ids)]
+names(ranked_genes_entrez) <- entrez_ids[!is.na(entrez_ids)]
+  
+# Resolve ties by adding a small random number
+ranked_genes_entrez <- ranked_genes_entrez + runif(length(ranked_genes_entrez), min = -1e-5, max = 1e-5)
+
+ranked_genes_entrez <- sort(ranked_genes_entrez, decreasing = TRUE)
+head(ranked_genes_entrez)
+
+set.seed(1234)
+GSEA_H <- GSEA(geneList = ranked_genes_entrez,
+                    TERM2GENE = H_t2g,       
+                    pvalueCutoff = 1.0,   
+                    eps = 0,                     
+                    nPermSimple = n_permutations, 
+                    minGSSize = 15,                 
+                    maxGSSize = 500,              
+                    verbose = TRUE)
+
+GSEA_C5 <- GSEA(geneList = ranked_genes_entrez,
+                    TERM2GENE = C5_t2g,
+                    pvalueCutoff = 1.0,
+                    eps = 0,
+                    nPermSimple = n_permutations,
+                    minGSSize = 15,
+                    maxGSSize = 500,
+                    verbose = TRUE)
+
+GSEA_C2 <- GSEA(geneList = ranked_genes_entrez,  
+                    TERM2GENE = C2_t2g,          
+                    pvalueCutoff = 1.0,   
+                    eps = 0,                         
+                    nPermSimple = n_permutations,   
+                    minGSSize = 15,                
+                    maxGSSize = 500,              
+                    verbose = TRUE)
+```
+
+
+```{r}
+#' Generate plots for Differential Expression counts
+#' @param data A data.frame with columns: Category, Count, Comparison
+#' @param title_text Title for the plot
+#' @param fill_colors Named vector of colors for the categories
+plot_de_counts <- function(data, title_text, fill_colors) {
+  ggplot(data, aes(x = Comparison, y = Count, fill = Category)) +
+    geom_bar(stat = "identity", position = "dodge") +
+    geom_text(aes(label = Count), 
+              position = position_dodge(width = 0.9), 
+              vjust = -0.5, size = 4) +
+    labs(title = title_text,
+         x = "Comparison",
+         y = "Number of Genes") +
+    theme_minimal() +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold")) +
+    scale_fill_manual(values = fill_colors)
+}
+
+#' Main wrapper to analyze QLF results, filter, and plot
+#' @param qlf_obj The output from glmQLFTest
+#' @param comparison_name String name for the comparison (e.g., "786o Control vs LoY")
+#' @param fc_threshold Log2 Fold Change threshold (default 1)
+#' @param p_val_threshold FDR threshold (default 0.05)
+run_de_analysis <- function(qlf_obj, comparison_name, fc_threshold = 1, p_val_threshold = 0.05) {
+  
+  # --- Step 1: Standard decideTests (FDR < 0.05, no FC cutoff) ---
+  is.de <- decideTests(qlf_obj, p.value = p_val_threshold)
+  
+  # Prepare data for Plot 1 (Simple counts)
+  simple_data <- data.frame(
+    Category = c("Upregulated", "Downregulated", "No Change"),
+    Count = c(sum(is.de == 1), sum(is.de == -1), sum(is.de == 0)),
+    Comparison = comparison_name
+  )
+  simple_data$Category <- factor(simple_data$Category, levels = c("Upregulated", "Downregulated", "No Change"))
+
+  # --- Step 2: Get ALL genes and filter for Strict ---
+  # Get table for ALL genes (n = Inf ensures we get the entire genome)
+  all_genes_table <- as.data.frame(topTags(qlf_obj, n = Inf)$table)
+  
+  # 2. Add the 'Significance' column (CRITICAL STEP)
+  all_genes_table$Significance <- "Not Significant"
+  all_genes_table$Significance[all_genes_table$FDR < p_val_threshold & all_genes_table$logFC >= fc_threshold] <- "Upregulated"
+  all_genes_table$Significance[all_genes_table$FDR < p_val_threshold & all_genes_table$logFC <= -fc_threshold] <- "Downregulated"
+  
+  # 3. Convert 'Significance' to a factor so colors map correctly
+  all_genes_table$Significance <- factor(all_genes_table$Significance, 
+                                         levels = c("Upregulated", "Downregulated", "Not Significant"))
+  
+  # Filter for strict thresholds
+  strict_genes <- all_genes_table[all_genes_table$FDR <= p_val_threshold & abs(all_genes_table$logFC) >= fc_threshold, ]
+  
+  # Count strict up/down
+  n_strict_up <- sum(strict_genes$logFC >= fc_threshold)
+  n_strict_down <- sum(strict_genes$logFC <= -fc_threshold)
+  n_strict_all <- nrow(strict_genes)
+  
+  # Prepare data for Plot 2 (Strict counts)
+  strict_data <- data.frame(
+    Category = c("Upregulated", "Downregulated", "ALL"),
+    Count = c(n_strict_up, n_strict_down, n_strict_all),
+    Comparison = comparison_name
+  )
+  strict_data$Category <- factor(strict_data$Category, levels = c("Upregulated", "Downregulated", "ALL"))
+  
+  # --- Step 3: Generate Plots ---
+  p1 <- plot_de_counts(
+    simple_data, 
+    paste0("DE Genes (FDR < ", p_val_threshold, ") - ", comparison_name),
+    c("Upregulated" = "orange", "Downregulated" = "lightblue", "No Change" = "gray")
+  )
+  
+  p2 <- plot_de_counts(
+    strict_data, 
+    paste0("DE Genes (FDR < ", p_val_threshold, " & |logFC| > ", fc_threshold, ") - ", comparison_name),
+    c("Upregulated" = "orange", "Downregulated" = "lightblue", "ALL" = "darkgreen")
+  )
+  
+  # Plot 3: Volcano Plot
+  # Get top 10 genes for labeling
+  top_genes <- head(strict_genes[order(strict_genes$FDR), ], 10)
+
+  p_volcano <- ggplot(all_genes_table, aes(x = logFC, y = -log10(FDR), color = Significance)) +
+    geom_point(alpha = 0.6, size = 1.5) +
+    scale_color_manual(values = c("Upregulated" = "red", "Downregulated" = "blue", "Not Significant" = "grey")) +
+    geom_vline(xintercept = c(-fc_threshold, fc_threshold), linetype = "dashed") +
+    geom_hline(yintercept = -log10(p_val_threshold), linetype = "dashed") +
+    # Add labels for top genes
+    geom_text_repel(data = top_genes, aes(label = gene_name), color = "black", max.overlaps = 20) +
+    labs(title = paste0("Volcano Plot: ", comparison_name),
+         x = "Log2 Fold Change",
+         y = "-Log10 FDR") +
+    theme_minimal()
+  
+  # --- Step 4: Return List ---
+  return(list(
+    summary_table = simple_data,
+    strict_table = strict_genes,
+    full_table = all_genes_table,
+    plot_simple = p1,
+    plot_strict = p2,
+    plot_volcano = p_volcano
+  ))
+}
+```
+
+```{r}
+# 1. Create a composite factor (CellLine + Condition)
+# This creates levels like "HCT116_Control", "HCT116_LoY", "DLD1_Control", etc.
+
+valid_names <- make.names(paste(samples$cell_line, samples$group, sep="_"))
+samples$interaction_group <- factor(valid_names)
+
+y <- DGEList(counts = raw.counts, samples = samples, group = samples$group)
+y$genes <- annotation
+keep <- filterByExpr(y)
+table(keep)
+
+y <- y[keep, , keep.lib.sizes=FALSE]
+y <- normLibSizes(y) # TMM normalization
+
+# 2. Create the new design matrix
+# We use ~0 so we get a column for every single combination
+design_per_cell <- model.matrix(~ 0 + interaction_group, data = y$samples)
+
+# Clean up column names for easier typing later (removes "interaction_group" prefix)
+colnames(design_per_cell) <- levels(samples$interaction_group)
+
+# 3. Re-estimate dispersion with this specific design
+# Note: You must re-run dispersion because the design changed
+y_per_cell <- estimateDisp(y, design_per_cell, robust=TRUE)
+fit_per_cell <- glmQLFit(y_per_cell, design_per_cell, robust=TRUE)
+
+plotBCV(y_per_cell)
+
+
+# 4. Define your contrasts (The questions you want to ask)
+# Replace 'CellLineA', 'CellLineB' with your actual cell line names
+my.contrasts <- makeContrasts(
+  CellLine_786o_Effect = X786o_LoY - X786o_Control,
+  a2058_Effect = a2058_LoY - a2058_Control,
+  lovo_Effect = lovo_LoY - lovo_Control,
+  analm6_Effect = nalm6_LoY - nalm6_Control,
+  snu1_Effect = snu1_LoY - snu1_Control,
+  thp1_Effect = thp1_LoY - thp1_Control,
+  levels = design_per_cell
+)
+
+# 5. Run the test for a specific cell line (e.g., CellLineA)
+qlf_786o <- glmQLFTest(fit_per_cell, contrast = my.contrasts[,"CellLine_786o_Effect"])
+topTags(qlf_786o)
+
+results_786o <- run_de_analysis(qlf_786o, "786o Control vs LoY", fc_threshold = 1)
+
+# View Plots
+print(results_786o$plot_simple)
+print(results_786o$plot_strict)
+print(results_786o$plot_volcano)
+
+
+
+```
+
+```{r}
+all_results <- list()
+
+# 2. Get the list of contrast names from your object
+contrast_names <- colnames(my.contrasts)
+
+# 3. Open a PDF to save all the plots in one file (Optional but recommended)
+pdf("All_CellLines_DE_Analysis.pdf", width = 8, height = 6)
+
+# 4. Loop through every contrast
+for (contrast_name in contrast_names) {
+  
+  message(paste("Processing:", contrast_name))
+  
+  # --- A. Run the QLF Test for this specific contrast ---
+  # We extract the specific column for the current cell line
+  qlf_current <- glmQLFTest(fit_per_cell, contrast = my.contrasts[, contrast_name])
+  
+  # --- B. Run your custom analysis function ---
+  # We remove "_Effect" from the name for a cleaner plot title
+  clean_title <- gsub("_Effect", " Control vs LoY", contrast_name)
+  
+  res <- run_de_analysis(qlf_current, 
+                         comparison_name = clean_title, 
+                         fc_threshold = 1)
+  
+  # --- C. Store the result in our master list ---
+  all_results[[contrast_name]] <- res
+  
+  # --- D. Print the plots to the PDF ---
+  print(res$plot_simple)
+  print(res$plot_strict)
+  print(res$plot_volcano)
+  
+  # --- E. (Optional) Save the significant genes to a CSV ---
+  write.csv(res$full_table, 
+            file = paste0("DE_Genes_", contrast_name, ".csv"),
+            row.names = FALSE)
+  write.csv(res$strict_table, 
+            file = paste0("DE_Genes_FC_", contrast_name, ".csv"),
+            row.names = FALSE)
+  
+}
+
+# Close the PDF file
+dev.off()
+```
+
